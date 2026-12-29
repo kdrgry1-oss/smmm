@@ -399,7 +399,7 @@ public class LucaExcelExporter
             docs.Add(new ExportDocument(
                 Date: invoice.IssueDate,
                 DocumentNo: invoice.InvoiceNumber,
-                Title: invoice.SenderTitle,
+                Title: invoice.SenderTitle ?? string.Empty,
                 Source: DocumentSource.Invoice,
                 Debits: debits,
                 VatByRate: vatByRate.Select(kv => new ExportVat(kv.Key, kv.Value)).ToList(),
@@ -416,7 +416,7 @@ public class LucaExcelExporter
                 continue;
             }
 
-            var rateRows = ReceiptVatMath.RowsOrLegacy(receipt.VatBreakdowns, receipt.VatRate, receipt.NetAmount, receipt.VatAmount);
+            var rateRows = ReceiptVatMath.RowsOrLegacy(receipt.VatBreakdowns ?? new List<ReceiptVatBreakdown>(), receipt.VatRate, receipt.NetAmount, receipt.VatAmount);
             var vatError = ReceiptVatMath.Validate(receipt.TotalAmount, receipt.NetAmount, receipt.VatAmount, rateRows);
             if (vatError is not null)
             {
@@ -583,7 +583,7 @@ public class LucaExcelExporter
         return new ExportDocument(
             Date: invoice.IssueDate,
             DocumentNo: invoice.InvoiceNumber,
-            Title: invoice.SenderTitle,
+            Title: invoice.SenderTitle ?? string.Empty,
             Source: DocumentSource.Invoice,
             Debits: new List<ExportDebit>(),
             VatByRate: new List<ExportVat>(),

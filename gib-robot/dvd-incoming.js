@@ -24,15 +24,24 @@ async function fetchIncoming(args,request=fetch,store=session){
   const cookies=(state.cookies||[]).filter(c=>['dijital.gib.gov.tr','.gib.gov.tr','.dijital.gib.gov.tr'].includes(c.domain)).map(c=>c.name+'='+c.value).join('; ');
   if(cookies)headers.Cookie=cookies;
   const budget=AbortSignal.timeout(150000),items=new Map();
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  let reqCount=0;
   for(const [a,b] of periods){
    let expected;
    for(let pageNo=1;pageNo<=1000;pageNo++){
-    const res=await request(BASE,{method:'POST',headers,redirect:'error',signal:AbortSignal.any([budget,AbortSignal.timeout(30000)]),body:JSON.stringify({meta:{pagination:{pageNo,pageSize:50},sortFieldName:'faturaNo',sortType:'DESC',filters:[]},data:{duzenlenmeTarihiBas:fmt(a),duzenlenmeTarihiSon:fmt(b)}})});
+    if(reqCount>0)await sleep(450);
+    reqCount++;
+    const payload=JSON.stringify({meta:{pagination:{pageNo,pageSize:50},sortFieldName:'faturaNo',sortType:'DESC',filters:[]},data:{duzenlenmeTarihiBas:fmt(a),duzenlenmeTarihiSon:fmt(b)}});
+    let res=await request(BASE,{method:'POST',headers,redirect:'error',signal:AbortSignal.any([budget,AbortSignal.timeout(30000)]),body:payload});
+    if(res.status===429){await sleep(3000);res=await request(BASE,{method:'POST',headers,redirect:'error',signal:AbortSignal.any([budget,AbortSignal.timeout(30000)]),body:payload});}
     if(res.status===401||res.status===403)throw Object.assign(Error('GİB fatura oturumu yenilenmeli.'),{renew:true});
-    const j=await res.json();
+    const j=await res.json().catch(()=>({}));
     if(res.status===422&&pageNo===1&&j.messages?.length===1&&j.messages[0].type==='INFO'&&j.messages[0].text==='e-Arşiv Faturanız bulunmamaktadır.')break;
-    const errMsg=j.messages?.find(m=>m.type==='ERROR')?.text;
-    if(!res.ok||errMsg)throw Error(errMsg?`GİB fatura sorgusu başarısız (HTTP ${res.status}): ${errMsg}`:'GİB fatura sorgusu başarısız (HTTP '+res.status+').');
+    const errMsgObj=j.messages?.find(m=>m.type==='ERROR');
+    const errMsg=errMsgObj?.text;
+    const isPermErr=errMsgObj?.code==='tdvd.auth.servis.yetki.hata';
+    const isTransient=(res.status===429||res.status>=500)&&!isPermErr;
+    if(!res.ok||errMsg)throw Object.assign(Error(errMsg?`GİB fatura sorgusu başarısız (HTTP ${res.status}): ${errMsg}`:'GİB fatura sorgusu başarısız (HTTP '+res.status+').'),{retryable:isTransient});
     const rows=j.resultListDenormalized,total=j.pageDetail?.total;
     const returnedPageNo=j.pageDetail?.pageNo;
     if(!Array.isArray(rows)||!Number.isInteger(total)||total<0||(returnedPageNo!==null&&returnedPageNo!==undefined&&returnedPageNo!==pageNo))throw Error('GİB fatura sayfalama yanıtı doğrulanamadı.');
@@ -44,6 +53,6 @@ async function fetchIncoming(args,request=fetch,store=session){
    }
   }
   return {ok:true,items:[...items.values()],message:`${items.size} fatura alındı. Uyarı: Kaynak Dijital Vergi Dairesi / e-Arşiv Faturalarım. Tutarlar GİB özetidir; kalemler, PDF/XML ve ayrı e-Fatura gelen kutusu bu sorguda yer almaz.`};
- }catch(e){if(e.renew&&token&&store.loadState(key)?.__sessionStorage?.token===token)store.markExpired(key);return {ok:false,items:[],retryable:false,needsCaptchaLogin:!!e.renew,requiresManual:!!e.renew,message:e.message?.startsWith('GİB')?e.message:'GİB fatura sorgusu tamamlanamadı; hiçbir kısmi kayıt aktarılmadı.'};}
+ }catch(e){if(e.renew&&token&&store.loadState(key)?.__sessionStorage?.token===token)store.markExpired(key);return {ok:false,items:[],retryable:!!e.retryable,needsCaptchaLogin:!!e.renew,requiresManual:!!e.renew,message:e.message?.startsWith('GİB')?e.message:'GİB fatura sorgusu tamamlanamadı; hiçbir kısmi kayıt aktarılmadı.'};}
 }
 module.exports={fetchIncoming,mapRow};

@@ -159,8 +159,9 @@ public class DailyPortalSyncWorker : BackgroundService
                 .Select(g => g.First())
                 .ToList();
 
-            // Fatura hedefleri: entegrasyon kaydı OLAN tüm aktif mükellefler (Mock hariç) + müşavir GİB mükellefleri.
-            // EInvoiceSyncService sağlayıcıyı mükellefin kendi kaydından veya müşavir GİB oturumundan seçer.
+            // Fatura hedefleri: kendi entegrasyon kaydı OLAN aktif mükellefler (Mock hariç).
+            // Not: GİB e-Arşiv fatura sorgusu (dvd-incoming) mükellefin kendi oturumunu gerektirir;
+            // yalnız müşavir oturumu olan mükellefler için FaturaSync kuyruğa alınmaz.
             var integrationInvoiceTargets = (await db.ClientIntegrations
                     .IgnoreQueryFilters()
                     .AsNoTracking()
@@ -174,7 +175,6 @@ public class DailyPortalSyncWorker : BackgroundService
                 .Select(x => (x.Id, x.TenantId));
 
             invoiceTargets = integrationInvoiceTargets
-                .Concat(byAdvisor)
                 .GroupBy(t => t.Item1)
                 .Select(g => g.First())
                 .ToList();
