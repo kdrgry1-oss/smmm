@@ -180,6 +180,14 @@ public class GibRobotClient
         /// <summary>true → bekleyen oturum iptal/zaman aşımı; "Yeni Kod" ile baştan başlanmalı.</summary>
         [JsonPropertyName("pendingExpired")]
         public bool PendingExpired { get; set; }
+
+        /// <summary>true → GİB kimlik bilgileri hatalı veya hesap kilitli; tekrar denenmemeli.</summary>
+        [JsonPropertyName("invalidCredentials")]
+        public bool InvalidCredentials { get; set; }
+
+        /// <summary>true → Gemini API harcama/kota sınırı veya devre kesici tetiklendi.</summary>
+        [JsonPropertyName("spendCapReached")]
+        public bool SpendCapReached { get; set; }
     }
 
     // ---------- Uçlar ----------
