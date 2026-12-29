@@ -31,9 +31,11 @@ async function fetchIncoming(args,request=fetch,store=session){
     if(res.status===401||res.status===403)throw Object.assign(Error('GİB fatura oturumu yenilenmeli.'),{renew:true});
     const j=await res.json();
     if(res.status===422&&pageNo===1&&j.messages?.length===1&&j.messages[0].type==='INFO'&&j.messages[0].text==='e-Arşiv Faturanız bulunmamaktadır.')break;
-    if(!res.ok||j.messages?.some(m=>m.type==='ERROR'))throw Error('GİB fatura sorgusu başarısız (HTTP '+res.status+').');
+    const errMsg=j.messages?.find(m=>m.type==='ERROR')?.text;
+    if(!res.ok||errMsg)throw Error(errMsg?`GİB fatura sorgusu başarısız (HTTP ${res.status}): ${errMsg}`:'GİB fatura sorgusu başarısız (HTTP '+res.status+').');
     const rows=j.resultListDenormalized,total=j.pageDetail?.total;
-    if(!Array.isArray(rows)||!Number.isInteger(total)||total<0||j.pageDetail?.pageNo!==pageNo)throw Error('GİB fatura sayfalama yanıtı doğrulanamadı.');
+    const returnedPageNo=j.pageDetail?.pageNo;
+    if(!Array.isArray(rows)||!Number.isInteger(total)||total<0||(returnedPageNo!==null&&returnedPageNo!==undefined&&returnedPageNo!==pageNo))throw Error('GİB fatura sayfalama yanıtı doğrulanamadı.');
     if(expected!==undefined&&expected!==total)throw Error('GİB fatura listesi sorgu sırasında değişti; tekrar deneyin.');expected=total;
     if(rows.length!==Math.min(50,Math.max(0,total-(pageNo-1)*50)))throw Error('GİB eksik fatura sayfası döndürdü.');
     for(const row of rows){const item=mapRow(row,key);const day=Date.parse(item.issueDate+'T00:00:00Z');if(day<a||day>b)throw Error('GİB sorgu aralığı dışında fatura döndürdü.');items.set(item.uuid,item);}

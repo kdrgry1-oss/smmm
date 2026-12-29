@@ -383,10 +383,11 @@ const SELECTORS = {
   clientSwitcher: {
     description: "Müşavir paneli — mükellef seçme kutusu / düğmesi",
     candidates: [
-      { text: /kullan[ıi]c[ıi]\s*de[gğ][iı][sş]t[iı]r/i },
-      { role: "button", name: /kullan[ıi]c[ıi]\s*de[gğ][iı][sş]t[iı]r/i },
-      { css: "button:has-text('KULLANICI DEĞİŞTİR')" },
-      { css: "button:has-text('Kullanıcı Değiştir')" },
+      { css: "button:has-text('KULLANICI DEĞİŞTİR'), a:has-text('KULLANICI DEĞİŞTİR'), [role='button']:has-text('KULLANICI DEĞİŞTİR')" },
+      { text: /KULLANICI\s*DEĞİŞTİR/i },
+      { text: /kullan[ıiİI]c[ıiİI]\s*de[gğĞ][ıiİI][sşŞ]t[ıiİI]r/i },
+      { role: "button", name: /kullan[ıiİI]c[ıiİI]\s*de[gğĞ][ıiİI][sşŞ]t[ıiİI]r/i },
+      { css: "button:has-text('Kullanıcı Değiştir'), a:has-text('Kullanıcı Değiştir')" },
       { role: "button", name: /Mükellef|Müşteri|İşlem\s*Yapılacak/i },
       { role: "combobox", name: /Mükellef|Müşteri|İşlem\s*Yapılacak/i },
       { css: "select[name*='mukellef' i]" },
