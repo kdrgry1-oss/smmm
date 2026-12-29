@@ -4,6 +4,13 @@ services:
   db:
     image: postgres:16
     restart: unless-stopped
+    mem_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     environment:
       POSTGRES_DB: malimusavir
       POSTGRES_USER: ${DB_USER}
@@ -35,6 +42,11 @@ services:
     # Tek Chromium ~20-50 süreç kullanır; 768 birkaç eşzamanlı tarayıcıya yeter.
     pids_limit: 768
     mem_limit: 2g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     environment:
       ROBOT_TOKEN: ${ROBOT_TOKEN}
       SESSION_DIR: /data/sessions
@@ -57,6 +69,13 @@ services:
     build:
       context: ../backend/MaliMusavir.Api
     restart: unless-stopped
+    mem_limit: 1536m
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     depends_on:
       db:
         condition: service_healthy
@@ -106,12 +125,26 @@ services:
       args:
         NEXT_PUBLIC_API_URL: "${PUBLIC_SCHEME:-https}://${DOMAIN}/api-proxy"
     restart: unless-stopped
+    mem_limit: 768m
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     depends_on:
       - api
 
   caddy:
     image: caddy:2
     restart: unless-stopped
+    mem_limit: 256m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     ports:
       - "80:80"
       - "443:443"

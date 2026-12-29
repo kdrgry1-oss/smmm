@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using MaliMusavir.Api.Beyanname;
 using MaliMusavir.Api.Infrastructure;
 using MaliMusavir.Api.Integrations;
@@ -8,12 +9,85 @@ using MaliMusavir.Api.Payments;
 using MaliMusavir.Api.Services;
 using MaliMusavir.Api.Tebligat;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Kestrel güvenlik ve DoS / Slowloris koruması
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.AddServerHeader = false;
+    options.Limits.MaxConcurrentConnections = 250;
+    options.Limits.MaxConcurrentUpgradedConnections = 100;
+    options.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(15);
+    options.Limits.KeepAliveTimeout = TimeSpan.FromSeconds(60);
+    options.Limits.MaxRequestBodySize = 30 * 1024 * 1024; // 30 MB genel sınır (fiş yükleme ucu kendi [RequestSizeLimit] ile 220 MB)
+});
+
+// Caddy / Cloudflare arkasından gerçek istemci IP'si ve HTTPS şeması
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
+// IP tabanlı hız sınırlama (brute-force ve DDoS/flood koruması)
+static string ResolveClientIp(HttpContext ctx)
+{
+    var cfIp = ctx.Request.Headers["CF-Connecting-IP"].FirstOrDefault()?.Trim();
+    if (!string.IsNullOrEmpty(cfIp)) return cfIp;
+    return ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+}
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, ct) =>
+    {
+        context.HttpContext.Response.Headers["Retry-After"] = "60";
+        context.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+        await context.HttpContext.Response.WriteAsync(
+            JsonSerializer.Serialize(new
+            {
+                status = 429,
+                message = "Çok fazla istek gönderdiniz. Lütfen bir dakika bekleyip tekrar deneyin."
+            }), ct);
+    };
+
+    // Genel API limiti: IP başına dakikada 120 istek
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(ctx =>
+    {
+        if (ctx.Request.Path.StartsWithSegments("/internal"))
+            return RateLimitPartition.GetNoLimiter("internal");
+
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: ResolveClientIp(ctx),
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 120,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+
+    // Kimlik doğrulama (login/register) sıkı limiti: IP başına dakikada 10 istek (BCrypt DoS + brute-force koruması)
+    options.AddPolicy("auth", ctx => RateLimitPartition.GetFixedWindowLimiter(
+        partitionKey: "auth:" + ResolveClientIp(ctx),
+        factory: _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = 10,
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+            AutoReplenishment = true
+        }));
+});
 
 // ---------- Servisler ----------
 
@@ -361,6 +435,26 @@ builder.Services.AddSwaggerGen(options =>
 
 var app = builder.Build();
 
+// Gözlemlenmeyen arka plan görev hatalarının süreci sessizce düşürmesini engelle
+TaskScheduler.UnobservedTaskException += (_, e) =>
+{
+    var log = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("UnobservedTask");
+    log.LogError(e.Exception, "Gözlemlenmeyen arka plan görevi hatası yakalandı.");
+    e.SetObserved();
+};
+
+app.UseForwardedHeaders();
+
+// Güvenlik yanıt başlıkları (savunma derinliği)
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+    context.Response.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    await next(context);
+});
+
 // ---------- Global hata yakalama middleware ----------
 // Beklenmeyen tüm hatalarda tutarlı, Türkçe { message } gövdesi döner.
 app.Use(async (context, next) =>
@@ -400,6 +494,7 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseCors("Default");
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();

@@ -2,15 +2,18 @@
 (panel) {
 	encode gzip
 
+	# Tarayıcı/bot sömürü yollarını ve üretimde kapalı olan Swagger/internal uçlarını kenarda kes
+	@blocked {
+		path /.env* /.git* /wp-login.php /wp-admin* /xmlrpc.php /phpmyadmin* /swagger* /internal/*
+	}
+	respond @blocked 404
+
 	# API istekleri backend'e
 	handle /api-proxy/* {
 		uri strip_prefix /api-proxy
 		reverse_proxy api:5000
 	}
 	handle /api/* {
-		reverse_proxy api:5000
-	}
-	handle /swagger* {
 		reverse_proxy api:5000
 	}
 
@@ -20,11 +23,13 @@
 	}
 
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
+		-X-Powered-By
 	}
 }
 
@@ -36,7 +41,7 @@ www.mukelleftakip.com.tr {
 	redir https://mukelleftakip.com.tr{uri} permanent
 }
 
-# DNS yayılması sırasında eski erişim adresi korunur.
+# Doğrudan IP üzerinden şifresiz HTTP erişimini HTTPS alan adına yönlendir.
 http://194.110.169.43 {
-	import panel
+	redir https://mukelleftakip.com.tr{uri} permanent
 }

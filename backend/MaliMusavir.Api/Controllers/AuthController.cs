@@ -4,6 +4,7 @@ using MaliMusavir.Api.Infrastructure;
 using MaliMusavir.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 
 namespace MaliMusavir.Api.Controllers;
@@ -32,6 +33,7 @@ public class AuthController : ControllerBase
     /// <summary>Yeni mali müşavir ofisi (tenant) + sahip kullanıcı kaydı. Deneme (trial) abonelik ile başlar.</summary>
     [HttpPost("register")]
     [AllowAnonymous]
+    [EnableRateLimiting("auth")]
     public async Task<ActionResult<AuthResponse>> Register([FromBody] RegisterRequest request)
     {
         var email = request.Email.Trim().ToLowerInvariant();
@@ -83,6 +85,7 @@ public class AuthController : ControllerBase
 
     [HttpPost("login")]
     [AllowAnonymous]
+    [EnableRateLimiting("auth")]
     public async Task<ActionResult<AuthResponse>> Login([FromBody] LoginRequest request)
     {
         var email = request.Email.Trim().ToLowerInvariant();

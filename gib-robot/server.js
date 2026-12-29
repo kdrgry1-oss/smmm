@@ -40,6 +40,7 @@
  * ilk 8 karakteri görünür.
  */
 
+const crypto = require("crypto");
 const express = require("express");
 const gib = require("./gib");
 const session = require("./session");
@@ -75,8 +76,10 @@ app.use((req, res, next) => {
     });
   }
 
-  const token = req.get("X-Robot-Token");
-  if (token !== ROBOT_TOKEN) {
+  const token = req.get("X-Robot-Token") || "";
+  const expectedHash = crypto.createHash("sha256").update(ROBOT_TOKEN).digest();
+  const suppliedHash = crypto.createHash("sha256").update(token).digest();
+  if (!token || !crypto.timingSafeEqual(expectedHash, suppliedHash)) {
     return res.status(401).json({
       ok: false,
       message: "Robot servisine erişim reddedildi (geçersiz X-Robot-Token).",
