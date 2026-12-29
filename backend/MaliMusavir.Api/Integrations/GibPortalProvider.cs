@@ -250,53 +250,81 @@ public class GibPortalProvider : IEInvoiceProvider
             }
             else if (TryParseAdvisorCredentials(apiKey, out var advisorTenantId2, out var targetTaxId2))
             {
-                var advisorCred = await _db.TenantGibCredentials
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(c => c.TenantId == advisorTenantId2, ct);
-
-                if (advisorCred is not null)
+                var sessionKey = GibRobotClient.AdvisorSessionKey(advisorTenantId2);
+                var backoffKey = MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.Hash(sessionKey);
+                if (MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.IsKeyInBackoff(backoffKey))
                 {
-                    try
+                    _logger.LogInformation("GİB müşavir oturumu bekleme süresinde; otomatik fatura OCR girişi atlandı. TenantId: {TenantId}", advisorTenantId2);
+                }
+                else
+                {
+                    var advisorCred = await _db.TenantGibCredentials
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(c => c.TenantId == advisorTenantId2, ct);
+
+                    if (advisorCred is not null)
                     {
-                        var pass = _secretProtector.Unprotect(advisorCred.PasswordEncrypted);
-                        var sessionKey = GibRobotClient.AdvisorSessionKey(advisorTenantId2);
-                        _logger.LogInformation("GİB fatura oturumu düşmüş; otomatik OCR girişi başlatılıyor. TenantId: {TenantId}", advisorTenantId2);
-                        var autoLoginRes = await _robot.AutoAdvisorLoginAsync(advisorCred.Username, pass, sessionKey, ct);
-                        if (autoLoginRes.Ok)
+                        try
                         {
-                            _logger.LogInformation("GİB otomatik OCR girişi başarılı! Fatura çekimi tekrarlanıyor.");
-                            response = await _robot.GetDocumentsAsAdvisorAsync(sessionKey, targetTaxId2, from.Date, to.Date, ct);
+                            var pass = _secretProtector.Unprotect(advisorCred.PasswordEncrypted);
+                            _logger.LogInformation("GİB fatura oturumu düşmüş; otomatik OCR girişi başlatılıyor. TenantId: {TenantId}", advisorTenantId2);
+                            var autoLoginRes = await _robot.AutoAdvisorLoginAsync(advisorCred.Username, pass, sessionKey, ct);
+                            if (autoLoginRes.Ok)
+                            {
+                                MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordSuccess(backoffKey);
+                                _logger.LogInformation("GİB otomatik OCR girişi başarılı! Fatura çekimi tekrarlanıyor.");
+                                response = await _robot.GetDocumentsAsAdvisorAsync(sessionKey, targetTaxId2, from.Date, to.Date, ct);
+                            }
+                            else
+                            {
+                                MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordFailure(backoffKey, autoLoginRes.InvalidCredentials);
+                                if (autoLoginRes.SpendCapReached || MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(autoLoginRes.Message, autoLoginRes.Diagnostic))
+                                {
+                                    MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
+                                }
+                            }
                         }
-                        else if (MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(autoLoginRes.Message, autoLoginRes.Diagnostic))
+                        catch (Exception ex)
                         {
-                            MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
+                            MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordFailure(backoffKey);
+                            _logger.LogWarning(ex, "Otomatik GİB müşavir girişi denendi fakat hata oluştu.");
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Otomatik GİB müşavir girişi denendi fakat hata oluştu.");
                     }
                 }
             }
             else if (TryParseCredentials(apiKey, out var username2, out var password2))
             {
-                try
+                var backoffKey = MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.Hash(username2);
+                if (MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.IsKeyInBackoff(backoffKey))
                 {
-                    _logger.LogInformation("GİB mükellef fatura oturumu düşmüş; otomatik OCR girişi başlatılıyor. Kullanıcı: {Username}", username2);
-                    var autoLoginRes = await _robot.AutoLoginAsync(username2, password2, ct);
-                    if (autoLoginRes.Ok)
-                    {
-                        _logger.LogInformation("GİB otomatik OCR girişi başarılı! Mükellef fatura çekimi tekrarlanıyor.");
-                        response = await _robot.GetDocumentsAsync(username2, password2, from.Date, to.Date, ct);
-                    }
-                    else if (MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(autoLoginRes.Message, autoLoginRes.Diagnostic))
-                    {
-                        MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
-                    }
+                    _logger.LogInformation("GİB mükellef oturumu bekleme süresinde; otomatik fatura OCR girişi atlandı.");
                 }
-                catch (Exception ex)
+                else
                 {
-                    _logger.LogWarning(ex, "Otomatik GİB mükellef girişi denendi fakat hata oluştu.");
+                    try
+                    {
+                        _logger.LogInformation("GİB mükellef fatura oturumu düşmüş; otomatik OCR girişi başlatılıyor. Kullanıcı: {Username}", username2);
+                        var autoLoginRes = await _robot.AutoLoginAsync(username2, password2, ct);
+                        if (autoLoginRes.Ok)
+                        {
+                            MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordSuccess(backoffKey);
+                            _logger.LogInformation("GİB otomatik OCR girişi başarılı! Mükellef fatura çekimi tekrarlanıyor.");
+                            response = await _robot.GetDocumentsAsync(username2, password2, from.Date, to.Date, ct);
+                        }
+                        else
+                        {
+                            MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordFailure(backoffKey, autoLoginRes.InvalidCredentials);
+                            if (autoLoginRes.SpendCapReached || MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(autoLoginRes.Message, autoLoginRes.Diagnostic))
+                            {
+                                MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordFailure(backoffKey);
+                        _logger.LogWarning(ex, "Otomatik GİB mükellef girişi denendi fakat hata oluştu.");
+                    }
                 }
             }
         }

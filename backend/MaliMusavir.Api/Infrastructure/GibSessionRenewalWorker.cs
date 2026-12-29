@@ -27,6 +27,31 @@ public sealed class GibSessionRenewalWorker(IServiceScopeFactory scopes, ILogger
 
     public static bool IsGlobalBackoffActive => DateTime.UtcNow < _globalBackoffUntil;
 
+    public static bool IsKeyInBackoff(string key) =>
+        Pending.TryGetValue(key, out var until) && until > DateTime.UtcNow;
+
+    public static void RecordSuccess(string key)
+    {
+        Pending.TryRemove(key, out _);
+        FailureCounts.TryRemove(key, out _);
+    }
+
+    public static TimeSpan RecordFailure(string key, bool invalidCredentials = false)
+    {
+        if (invalidCredentials)
+        {
+            FailureCounts[key] = 10;
+            var longBackoff = TimeSpan.FromHours(24);
+            Pending[key] = DateTime.UtcNow.Add(longBackoff);
+            return longBackoff;
+        }
+
+        var fails = FailureCounts.AddOrUpdate(key, 1, (_, c) => c + 1);
+        var backoff = GetBackoffDuration(fails);
+        Pending[key] = DateTime.UtcNow.Add(backoff);
+        return backoff;
+    }
+
     private static TimeSpan GetBackoffDuration(int failures) => failures switch
     {
         <= 1 => TimeSpan.FromMinutes(15),
@@ -213,13 +238,10 @@ public sealed class GibSessionRenewalWorker(IServiceScopeFactory scopes, ILogger
                 }
                 else
                 {
-                    fails++;
-                    FailureCounts[key] = fails;
-                    var backoff = GetBackoffDuration(fails);
-                    Pending[key] = now.Add(backoff);
+                    var backoff = RecordFailure(key, result.InvalidCredentials);
                     logger.LogWarning("GİB periyodik tarama: Otomatik giriş başarısız ({Message}). {Backoff} sonra tekrar denenecek. ClientId:{ClientId}", result.Message, backoff, integration.ClientId);
 
-                    if (CheckRateLimitOrSpendCap(result.Message, result.Diagnostic))
+                    if (result.SpendCapReached || CheckRateLimitOrSpendCap(result.Message, result.Diagnostic))
                     {
                         TripGlobalBackoff(TimeSpan.FromHours(1));
                         break;
@@ -269,13 +291,10 @@ public sealed class GibSessionRenewalWorker(IServiceScopeFactory scopes, ILogger
             }
             else
             {
-                fails++;
-                FailureCounts[key] = fails;
-                var backoff = GetBackoffDuration(fails);
-                Pending[key] = now.Add(backoff);
+                var backoff = RecordFailure(key, result.InvalidCredentials);
                 logger.LogWarning("GİB periyodik tarama: Müşavir otomatik giriş başarısız ({Message}). {Backoff} sonra tekrar denenecek. TenantId:{TenantId}", result.Message, backoff, advisor.TenantId);
 
-                if (CheckRateLimitOrSpendCap(result.Message, result.Diagnostic))
+                if (result.SpendCapReached || CheckRateLimitOrSpendCap(result.Message, result.Diagnostic))
                 {
                     TripGlobalBackoff(TimeSpan.FromHours(1));
                     break;
@@ -330,7 +349,11 @@ public sealed class GibSessionRenewalWorker(IServiceScopeFactory scopes, ILogger
                 return true;
             }
 
-            if (CheckRateLimitOrSpendCap(result.Message, null))
+            if (result.InvalidCredentials)
+            {
+                RecordFailure(key, invalidCredentials: true);
+            }
+            if (result.SpendCapReached || CheckRateLimitOrSpendCap(result.Message, result.Diagnostic))
             {
                 TripGlobalBackoff(TimeSpan.FromHours(1));
             }
@@ -364,7 +387,11 @@ public sealed class GibSessionRenewalWorker(IServiceScopeFactory scopes, ILogger
                 return true;
             }
 
-            if (CheckRateLimitOrSpendCap(result.Message, null))
+            if (result.InvalidCredentials)
+            {
+                RecordFailure(key, invalidCredentials: true);
+            }
+            if (result.SpendCapReached || CheckRateLimitOrSpendCap(result.Message, result.Diagnostic))
             {
                 TripGlobalBackoff(TimeSpan.FromHours(1));
             }

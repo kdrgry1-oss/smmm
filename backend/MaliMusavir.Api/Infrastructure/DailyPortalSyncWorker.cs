@@ -29,26 +29,37 @@ public class DailyPortalSyncWorker : BackgroundService
     /// <summary>Her turda taranan geriye dönük aralık (geç düşen belgeler ve tebligatlar yakalanır).</summary>
     public const int LookbackDays = 60;
 
+    /// <summary>Varsayılan senkron aralığı (saat). GIB_SYNC_INTERVAL_HOURS ile değiştirilebilir (1-24).</summary>
+    private const int DefaultSyncIntervalHours = 4;
+
     /// <summary>Zamanı kaçırmamak için dakikada bir kontrol edilir.</summary>
     private static readonly TimeSpan CheckInterval = TimeSpan.FromMinutes(1);
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<DailyPortalSyncWorker> _logger;
+    private readonly int _syncIntervalHours;
 
-    /// <summary>Aynı saat diliminde ikinci kez tetiklenmeyi engeller.</summary>
-    private DateTime? _lastRunHour;
+    /// <summary>Aynı aralık diliminde ikinci kez tetiklenmeyi engeller.</summary>
+    private DateTime? _lastRunSlot;
 
-    public DailyPortalSyncWorker(IServiceScopeFactory scopeFactory, ILogger<DailyPortalSyncWorker> logger)
+    public DailyPortalSyncWorker(
+        IServiceScopeFactory scopeFactory,
+        IConfiguration configuration,
+        ILogger<DailyPortalSyncWorker> logger)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
+        var raw = configuration["GIB_SYNC_INTERVAL_HOURS"];
+        _syncIntervalHours = int.TryParse(raw, out var parsed) && parsed >= 1 && parsed <= 24
+            ? parsed
+            : DefaultSyncIntervalHours;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _logger.LogInformation(
-            "GİB portal saatlik senkron tetikleyicisi başladı (her saat başı tüm mükellefler taranır, son {Days} gün).",
-            LookbackDays);
+            "GİB portal periyodik senkron tetikleyicisi başladı (her {Hours} saatte bir tüm mükellefler taranır, son {Days} gün).",
+            _syncIntervalHours, LookbackDays);
 
         var isFirstRun = true;
 
@@ -57,13 +68,14 @@ public class DailyPortalSyncWorker : BackgroundService
             try
             {
                 var localNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TurkeyTimeZone);
-                var currentHour = new DateTime(localNow.Year, localNow.Month, localNow.Day, localNow.Hour, 0, 0);
+                var slotHour = (localNow.Hour / _syncIntervalHours) * _syncIntervalHours;
+                var currentSlot = new DateTime(localNow.Year, localNow.Month, localNow.Day, slotHour, 0, 0);
 
-                if (isFirstRun || _lastRunHour != currentHour)
+                if (isFirstRun || _lastRunSlot != currentSlot)
                 {
                     isFirstRun = false;
-                    _lastRunHour = currentHour;
-                    _logger.LogInformation("GİB portal saatlik tarama döngüsü başladı: {Time:yyyy-MM-dd HH:00}", currentHour);
+                    _lastRunSlot = currentSlot;
+                    _logger.LogInformation("GİB portal periyodik tarama döngüsü başladı: {Time:yyyy-MM-dd HH:00}", currentSlot);
                     await EnqueueAllAsync(stoppingToken);
                 }
             }

@@ -132,57 +132,69 @@ public class GibPortalTebligatProvider : IETebligatProvider
             }
             else if (hasOwnCredentials)
             {
+                // /tebligat ucu (gib.js runFlow) mükellefin kendi kimliğiyle zaten otomatik girişi
+                // dahili olarak denedi. Burada ikinci kez AutoLoginAsync çağırıp Gemini kotasını
+                // ikiye katlamamak için yalnız backoff kaydı düşülür.
                 try
                 {
                     var plain = _secretProtector.Unprotect(integration!.ApiKeyEncrypted!);
-                    if (GibPortalProvider.TryParseCredentials(plain, out var u, out var p))
+                    if (GibPortalProvider.TryParseCredentials(plain, out var u, out _))
                     {
-                        _logger.LogInformation("GİB mükellef tebligat oturumu düşmüş; otomatik OCR girişi başlatılıyor. ClientId: {ClientId}", client.Id);
-                        var autoLoginRes = await _robot.AutoLoginAsync(u, p, ct);
-                        if (autoLoginRes.Ok)
-                        {
-                            _logger.LogInformation("GİB otomatik OCR girişi başarılı! Mükellef tebligat çekimi tekrarlanıyor.");
-                            response = await _robot.GetTebligatAsync(u, p, from, to, ct);
-                        }
-                        else if (MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(autoLoginRes.Message, autoLoginRes.Diagnostic))
-                        {
-                            MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
-                        }
+                        var backoffKey = MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.Hash(u);
+                        MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordFailure(backoffKey, response.InvalidCredentials);
+                    }
+                    if (response.SpendCapReached || MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(response.Message, response.Diagnostic))
+                    {
+                        MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
                     }
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Otomatik GİB mükellef girişi denendi fakat hata oluştu.");
+                    _logger.LogWarning(ex, "GİB mükellef tebligat backoff kaydı sırasında hata oluştu.");
                 }
             }
             else
             {
-                // Müşavir kimliği tanımlıysa otomatik giriş dene (Yerel OCR ile captcha çözümü)
-                var advisorCred = await _db.TenantGibCredentials
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(c => c.TenantId == client.TenantId, ct);
-
-                if (advisorCred is not null)
+                // Müşavir kimliği tanımlıysa otomatik giriş dene (bekleme süresi aktif değilse)
+                var sessionKey = GibRobotClient.AdvisorSessionKey(client.TenantId);
+                var backoffKey = MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.Hash(sessionKey);
+                if (MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.IsKeyInBackoff(backoffKey))
                 {
-                    try
+                    _logger.LogInformation("GİB müşavir oturumu bekleme süresinde; otomatik tebligat OCR girişi atlandı. TenantId: {TenantId}", client.TenantId);
+                }
+                else
+                {
+                    var advisorCred = await _db.TenantGibCredentials
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(c => c.TenantId == client.TenantId, ct);
+
+                    if (advisorCred is not null)
                     {
-                        var pass = _secretProtector.Unprotect(advisorCred.PasswordEncrypted);
-                        var sessionKey = GibRobotClient.AdvisorSessionKey(client.TenantId);
-                        _logger.LogInformation("GİB oturumu düşmüş; otomatik OCR girişi başlatılıyor. TenantId: {TenantId}", client.TenantId);
-                        var autoLoginRes = await _robot.AutoAdvisorLoginAsync(advisorCred.Username, pass, sessionKey, ct);
-                        if (autoLoginRes.Ok)
+                        try
                         {
-                            _logger.LogInformation("GİB otomatik OCR girişi başarılı! Tebligat çekimi tekrarlanıyor.");
-                            response = await _robot.GetTebligatAsAdvisorAsync(sessionKey, client.TaxId, from, to, ct);
+                            var pass = _secretProtector.Unprotect(advisorCred.PasswordEncrypted);
+                            _logger.LogInformation("GİB oturumu düşmüş; otomatik OCR girişi başlatılıyor. TenantId: {TenantId}", client.TenantId);
+                            var autoLoginRes = await _robot.AutoAdvisorLoginAsync(advisorCred.Username, pass, sessionKey, ct);
+                            if (autoLoginRes.Ok)
+                            {
+                                MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordSuccess(backoffKey);
+                                _logger.LogInformation("GİB otomatik OCR girişi başarılı! Tebligat çekimi tekrarlanıyor.");
+                                response = await _robot.GetTebligatAsAdvisorAsync(sessionKey, client.TaxId, from, to, ct);
+                            }
+                            else
+                            {
+                                MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordFailure(backoffKey, autoLoginRes.InvalidCredentials);
+                                if (autoLoginRes.SpendCapReached || MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(autoLoginRes.Message, autoLoginRes.Diagnostic))
+                                {
+                                    MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
+                                }
+                            }
                         }
-                        else if (MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.CheckRateLimitOrSpendCap(autoLoginRes.Message, autoLoginRes.Diagnostic))
+                        catch (Exception ex)
                         {
-                            MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.TripGlobalBackoff(TimeSpan.FromHours(1));
+                            MaliMusavir.Api.Infrastructure.GibSessionRenewalWorker.RecordFailure(backoffKey);
+                            _logger.LogWarning(ex, "Otomatik GİB girişi denendi fakat hata oluştu.");
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Otomatik GİB girişi denendi fakat hata oluştu.");
                     }
                 }
             }

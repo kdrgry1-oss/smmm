@@ -21,9 +21,29 @@ const { createWorker } = require("tesseract.js");
 
 let _tesseractWorker = null;
 
-// Devre Kesici (Circuit Breaker) durumu
+// Devre Kesici (Circuit Breaker) durumu ve günlük Gemini istek kotası
 let _circuitBreakerUntil = 0;
 let _circuitBreakerReason = null;
+
+const GEMINI_DAILY_CAP = (() => {
+  const parsed = Number(process.env.GEMINI_DAILY_CAP);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 150;
+})();
+let _dailyCountDay = new Date().toISOString().slice(0, 10);
+let _dailyGeminiCalls = 0;
+
+function resetDailyCounterIfNeeded() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== _dailyCountDay) {
+    _dailyCountDay = today;
+    _dailyGeminiCalls = 0;
+  }
+}
+
+function isDailyCapReached() {
+  resetDailyCounterIfNeeded();
+  return _dailyGeminiCalls >= GEMINI_DAILY_CAP;
+}
 
 function isCircuitOpen() {
   return Date.now() < _circuitBreakerUntil;
@@ -44,10 +64,13 @@ function resetCircuit() {
 }
 
 function getCircuitStatus() {
+  resetDailyCounterIfNeeded();
   return {
     isOpen: isCircuitOpen(),
     reason: _circuitBreakerReason,
     remainingSeconds: isCircuitOpen() ? Math.round((_circuitBreakerUntil - Date.now()) / 1000) : 0,
+    dailyGeminiCalls: _dailyGeminiCalls,
+    dailyGeminiCap: GEMINI_DAILY_CAP,
   };
 }
 
@@ -140,6 +163,12 @@ async function solveWithGemini(imageBuffer) {
     return null;
   }
 
+  if (isDailyCapReached()) {
+    tripCircuit(`Günlük Gemini istek sınırı (${GEMINI_DAILY_CAP}) doldu`, 60);
+    return null;
+  }
+
+  _dailyGeminiCalls += 1;
   // Yalnızca TEK bir model kullan (yedek model döngüsü kotayı katlayarak tüketir).
   const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
   const base64 = imageBuffer.toString("base64");
@@ -240,9 +269,24 @@ async function solveWithTesseract(imageBuffer) {
 async function solveCaptcha(rawBuffer, page = null) {
   if (!rawBuffer && !page) return null;
 
-  // 1. ÖNCELİK: Gemini Vision (Yalnızca devre kesici KAPALIYSA çağrılır — kredi korumalı)
-  if (process.env.GEMINI_API_KEY && rawBuffer && !isCircuitOpen()) {
-    console.log("[solveCaptcha] Gemini AI ile çözülüyor...");
+  // 1. ÖNCELİK: Ücretsiz yerel Tesseract OCR (Canvas 2.5x ön işleme ile yüksek güven eşiği)
+  // Yüksek güvenle (confidence >= 75, tam 5 karakter) okunursa Gemini'ye hiç gidilmez.
+  let cleanedResult = null;
+  if (page) {
+    console.log("[solveCaptcha] Önce yerel Tesseract (Canvas 2.5x) deneniyor...");
+    const cleaned = await preprocessCaptchaInPage(page);
+    if (cleaned) {
+      cleanedResult = await solveWithTesseract(cleaned);
+      if (cleanedResult && cleanedResult.code && cleanedResult.code.length === 5 && cleanedResult.confidence >= 75) {
+        console.log(`[solveCaptcha] Yerel Tesseract yüksek güvenle çözdü (${Math.round(cleanedResult.confidence)}%): ${cleanedResult.code}`);
+        return cleanedResult;
+      }
+    }
+  }
+
+  // 2. İKİNCİL: Gemini Vision (Yalnızca Tesseract emin değilse, devre kesici kapalıysa ve günlük sınır dolmadıysa)
+  if (process.env.GEMINI_API_KEY && rawBuffer && !isCircuitOpen() && !isDailyCapReached()) {
+    console.log("[solveCaptcha] Yerel OCR yetersiz; Gemini AI ile çözülüyor...");
     const aiResult = await solveWithGemini(rawBuffer);
     if (aiResult && aiResult.code && aiResult.code.length >= 4) {
       console.log(`[solveCaptcha] Gemini sonucu: ${aiResult.code}`);
@@ -250,33 +294,18 @@ async function solveCaptcha(rawBuffer, page = null) {
     }
   }
 
-  // 2. İKİNCİL: Canvas ile temizlenip büyütülmüş görsel üzerinden Tesseract
-  if (page) {
-    console.log("[solveCaptcha] Canvas ön işleme (2.5x ölçek) ile temizlenip deneniyor...");
-    const cleaned = await preprocessCaptchaInPage(page);
-    if (cleaned) {
-      const cleanResult = await solveWithTesseract(cleaned);
-      if (cleanResult && cleanResult.code && cleanResult.code.length === 5) {
-        console.log(`[solveCaptcha] Tesseract (temizlenmiş) sonucu: ${cleanResult.code}`);
-        return cleanResult;
-      }
-    }
+  // 3. ÜÇÜNCÜL: Canvas ön işleme sonucu (5 karakterli, daha düşük güvenli)
+  if (cleanedResult && cleanedResult.code && cleanedResult.code.length === 5) {
+    console.log(`[solveCaptcha] Tesseract (temizlenmiş fallback) sonucu: ${cleanedResult.code}`);
+    return cleanedResult;
   }
 
-  // 3. ÜÇÜNCÜL: Yerel Tesseract OCR (Ham görsel üzerinden)
+  // 4. DÖRDÜNCÜL: Yerel Tesseract OCR (Ham görsel üzerinden)
   if (rawBuffer) {
     console.log("[solveCaptcha] Yerel Tesseract (ham) deneniyor...");
     const rawResult = await solveWithTesseract(rawBuffer);
-    if (rawResult && rawResult.code && rawResult.code.length >= 5 && rawResult.confidence > 50) {
-      console.log(`[solveCaptcha] Tesseract (ham) sonucu: ${rawResult.code}`);
-      return rawResult;
-    }
-  }
-
-  // 4. Son fallback: Varsa 4-6 karakter arası kodu kabul et
-  if (rawBuffer) {
-    const rawResult = await solveWithTesseract(rawBuffer);
     if (rawResult && rawResult.code && rawResult.code.length >= 4 && rawResult.code.length <= 6) {
+      console.log(`[solveCaptcha] Tesseract (ham) sonucu: ${rawResult.code}`);
       return rawResult;
     }
   }

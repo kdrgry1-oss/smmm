@@ -74,6 +74,14 @@ public class GibRobotClient
         [JsonPropertyName("needsCaptchaLogin")]
         public bool NeedsCaptchaLogin { get; set; }
 
+        /// <summary>true → GİB kimlik bilgileri hatalı veya hesap kilitli; tekrar denenmemeli.</summary>
+        [JsonPropertyName("invalidCredentials")]
+        public bool InvalidCredentials { get; set; }
+
+        /// <summary>true → Gemini API harcama/kota sınırı veya devre kesici tetiklendi.</summary>
+        [JsonPropertyName("spendCapReached")]
+        public bool SpendCapReached { get; set; }
+
         /// <summary>Son ekranın kısa özeti (başlık/URL/metin/ekran görüntüsü yolu) — teşhis içindir.</summary>
         [JsonPropertyName("diagnostic")]
         public string? Diagnostic { get; set; }

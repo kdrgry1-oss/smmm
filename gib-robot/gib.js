@@ -746,8 +746,9 @@ async function isLoggedIn(page) {
     return true;
   }
 
-  // 5. Giriş formu yoksa ve URL login değilse
-  return !page.url().toLowerCase().includes("login");
+  // 5. Ne giriş göstergesi ne de geçerli token var → oturum açık sayılmaz
+  // (S.URLS.login = "/portal" olduğundan URL'de "login" geçmemesi giriş kanıtı DEĞİLDİR).
+  return false;
 }
 
 /**
@@ -760,8 +761,8 @@ async function isLoggedIn(page) {
  */
 async function ensureSession(context, page, username) {
   await page.goto(S.URLS.login, { waitUntil: "domcontentloaded", timeout: SESSION_CHECK_TIMEOUT_MS });
-  // Token ve giriş işareti çoğu kez ilk render'da gelir; sabit 1-2 sn bekleme yerine
-  // kısa seçici denetimiyle devam edilir.
+  // SPA hidrasyonu ve sessionStorage token kontrolü için kısa ağ dinginliği beklemesi.
+  await page.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => {});
 
   // Önbellekten gelen oturum hâlâ geçerli mi?
   if (await isLoggedIn(page)) {
@@ -1562,18 +1563,39 @@ async function refreshCaptcha(page) {
  *
  * @returns {Promise<{ok:boolean, message:string, method?:string, diagnostic?:string}>}
  */
+/** Hesap bazlı auto-login bekleme haritası: başarısız/hatalı şifre sonrası Gemini/GİB dövülmez. */
+const autoLoginCooldowns = new Map(); // hashedKey -> { until: number, reason: string, invalidCredentials: boolean }
+const AUTO_LOGIN_COOLDOWN_MS = Number(process.env.AUTO_LOGIN_COOLDOWN_MS || 10 * 60 * 1000);
+const INVALID_CRED_COOLDOWN_MS = Number(process.env.INVALID_CRED_COOLDOWN_MS || 60 * 60 * 1000);
+
 async function autoLogin({ username, password, sessionKey }) {
   if (!username || !password) {
     return { ok: false, message: "GİB kullanıcı kodu ve şifresi zorunludur.", items: [] };
   }
 
   const storageKey = sessionKey || username;
+  const hashedKey = session.sessionKey(storageKey);
 
   // 0. Ön kontrol: Disk üzerinde geçerli oturum zaten varsa tarayıcı açmadan dön (kredi/CPU tasarrufu)
-  const existing = session.loadStateByKey(session.sessionKey(storageKey));
-  if (existing && !existing.expiredAt) {
-    console.log(`[auto-login] Oturum zaten geçerli ve aktif — anahtar:${storageKey}`);
+  const existing = session.loadStateByKey(hashedKey);
+  if (existing && !existing.expiredAt && existing.__sessionStorage?.token) {
+    autoLoginCooldowns.delete(hashedKey);
+    console.log(`[auto-login] Oturum zaten geçerli ve aktif — anahtar:${hashedKey.slice(0, 8)}`);
     return { ok: true, message: "Oturum zaten aktif (kayıtlı oturum kullanıldı).", alreadyLoggedIn: true };
+  }
+
+  // 0b. Hesap bazlı bekleme (cooldown) kontrolü
+  const cooldown = autoLoginCooldowns.get(hashedKey);
+  if (cooldown && Date.now() < cooldown.until) {
+    const remainingMin = Math.max(1, Math.ceil((cooldown.until - Date.now()) / 60000));
+    console.warn(`[auto-login] Bekleme süresi aktif (${remainingMin} dk kaldı), OCR/Gemini çağrısı atlandı.`);
+    return {
+      ok: false,
+      requiresManual: true,
+      needsCaptchaLogin: !cooldown.invalidCredentials,
+      invalidCredentials: cooldown.invalidCredentials,
+      message: cooldown.reason || `Otomatik giriş beklemede (${remainingMin} dk sonra tekrar denenecek).`,
+    };
   }
 
   console.log(`[auto-login] Otomatik giriş başlatılıyor — anahtar:${storageKey}`);
@@ -1637,20 +1659,29 @@ async function autoLogin({ username, password, sessionKey }) {
       }
 
       if (loginSuccess) {
-        try {
-          const state = await context.storageState();
-          state.__sessionStorage = await captureSessionStorage(page);
+        // SPA yönlendirmesi bitip sessionStorage.token yazılana kadar bekle (en fazla 5 sn).
+        // Token yazılmadan çıkılırsa saveState sessizce atlar ve her istekte yeniden giriş döngüsü oluşur.
+        await page
+          .waitForFunction(() => {
+            const t = window.sessionStorage.getItem("token");
+            return typeof t === "string" && t.trim().length > 0;
+          }, null, { timeout: 5000 })
+          .catch(() => {});
+
+        const state = await context.storageState();
+        state.__sessionStorage = await captureSessionStorage(page);
+        if (state.__sessionStorage?.token) {
           session.saveState(storageKey, state);
-          console.log(`[auto-login] Giriş BAŞARILI, oturum kaydedildi (${solution.method} ile çözüldü).`);
-        } catch (saveErr) {
-          console.warn("[auto-login] Oturum durumu kaydedilemedi:", saveErr.message);
+          autoLoginCooldowns.delete(hashedKey);
+          console.log(`[auto-login] Giriş BAŞARILI, oturum + token kaydedildi (${solution.method} ile çözüldü).`);
+          await closeQuietly(browser);
+          return {
+            ok: true,
+            message: `Otomatik giriş başarılı (${solution.method} OCR ile çözüldü). Oturum kaydedildi.`,
+            method: solution.method,
+          };
         }
-        await closeQuietly(browser);
-        return {
-          ok: true,
-          message: `Otomatik giriş başarılı (${solution.method} OCR ile çözüldü). Oturum kaydedildi.`,
-          method: solution.method,
-        };
+        console.warn("[auto-login] Giriş sonrası sessionStorage token yakalanamadı; oturum kaydedilmedi.");
       }
 
       // Başarısız: Hata nedenini kontrol et
@@ -1663,6 +1694,11 @@ async function autoLogin({ username, password, sessionKey }) {
         // Şifre yanlışsa veya hesap kilitliyse tekrar tekrar captcha çözüp deneme yapılmaz
         if (/bilgiler\s*hatalıdır|kilitli|bloke/i.test(reason)) {
           console.warn(`[auto-login] Kimlik bilgileri hatalı veya hesap kilitli, denemeler durduruluyor.`);
+          autoLoginCooldowns.set(hashedKey, {
+            until: Date.now() + INVALID_CRED_COOLDOWN_MS,
+            reason: `GİB girişi başarısız: ${reason}`,
+            invalidCredentials: true,
+          });
           await closeQuietly(browser);
           return {
             ok: false,
@@ -1689,14 +1725,20 @@ async function autoLogin({ username, password, sessionKey }) {
 
     await closeQuietly(browser);
     const isCircuit = captchaSolver.isCircuitOpen();
+    const failMessage = isCircuit
+      ? "Gemini API harcama veya kota limiti nedeniyle otomatik giriş durduruldu. Lütfen manuel giriş yapın."
+      : `Otomatik OCR girişi ${MAX_OCR_ATTEMPTS} denemede doğrulanamadı. Lütfen manuel giriş yapın.`;
+    autoLoginCooldowns.set(hashedKey, {
+      until: Date.now() + AUTO_LOGIN_COOLDOWN_MS,
+      reason: failMessage,
+      invalidCredentials: false,
+    });
     return {
       ok: false,
       requiresManual: true,
       needsCaptchaLogin: true,
       spendCapReached: isCircuit,
-      message: isCircuit
-        ? "Gemini API harcama veya kota limiti nedeniyle otomatik giriş durduruldu. Lütfen manuel giriş yapın."
-        : `Otomatik OCR girişi ${MAX_OCR_ATTEMPTS} denemede doğrulanamadı. Lütfen manuel giriş yapın.`,
+      message: failMessage,
     };
   } catch (err) {
     await closeQuietly(browser);
@@ -2194,7 +2236,18 @@ async function runFlow(username, password, work, options = {}) {
           if (targetTaxId) {
             await selectClient(page, targetTaxId);
           }
-          return await work({ page, context, reusedSession, jsonResponses });
+          const result = await work({ page, context, reusedSession, jsonResponses });
+          // Başarılı çekim sonrası tazelenen çerez + sessionStorage token'ını diske yaz (TTL kayan pencere)
+          try {
+            const refreshed = await context.storageState();
+            refreshed.__sessionStorage = await captureSessionStorage(page);
+            if (refreshed.__sessionStorage?.token) {
+              session.saveState(identity, refreshed);
+            }
+          } catch (_) {
+            // kayıt yenileme hatası çekim sonucunu bozmaz
+          }
+          return result;
         } catch (err) {
           // Teşhis bilgisi (varsa) hataya iliştirilir; tarayıcı kapanmadan alınmalıdır.
           if (!err.details && !err.diagnosticInfo) {
@@ -2210,7 +2263,11 @@ async function runFlow(username, password, work, options = {}) {
         return await flowBudget.bounded(() => attemptOnce(cached), REQUEST_TIMEOUT_MS);
       } catch (err) {
         if (err && err.needsCaptchaLogin) {
-          session.markExpired(identity);
+          // Yalnızca diskteki token hâlâ bizim denediğimiz token ise expired işaretle (taze oturumu ezme)
+          const currentOnDisk = session.loadState(identity);
+          if (!currentOnDisk || currentOnDisk.__sessionStorage?.token === cached?.__sessionStorage?.token) {
+            session.markExpired(identity);
+          }
           if (username && password && !autoLoginAttempted) {
             console.log(`[runFlow] Oturum düşmüş, otomatik OCR ile yenilenip tekrar denenecek — ${identity}`);
             const autoRes = await flowBudget.bounded(() => autoLogin({ username, password, sessionKey }), REQUEST_TIMEOUT_MS).catch(() => null);

@@ -59,18 +59,17 @@ let stopped = false;
 async function heartbeatOne(clientKey) {
   const outcome = await session.tryWithKeyLock(clientKey, async () => {
     // Kilit alındıktan sonra dosya yeniden okunur (bu arada değişmiş olabilir).
-    const state = session.loadStateByKeyRaw
-      ? session.loadStateByKeyRaw(clientKey)
-      : null;
-    const effective = state || readForHeartbeat(clientKey);
+    const effective = readForHeartbeat(clientKey);
     if (!effective) return "skipped"; // dosya silinmiş/expired işaretli
 
     const result = await gib.sessionHeartbeat(effective);
 
     if (result.alive) {
-      // Başarılı hareket → state yeniden yazılır: çerezler tazelenir, mtime ilerler
-      // (TTL "son başarılı hareketten itibaren" sayılır — kayan pencere).
-      session.saveStateByKey(clientKey, result.storageState);
+      // Başarılı hareket → yalnızca geçerli token varsa state yeniden yazılır:
+      // çerezler tazelenir, mtime ilerler (TTL kayan penceresi).
+      if (result.storageState?.__sessionStorage?.token) {
+        session.saveStateByKey(clientKey, result.storageState);
+      }
       return "alive";
     }
     if (result.loggedOut) {
